@@ -1,5 +1,8 @@
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
+#include <cmath>
+#include <vector>
 #include <cuda_runtime.h>
 
 __global__ void kernel_v0(const float* __restrict__ input, float* __restrict__ output, int N) {
@@ -24,8 +27,7 @@ __global__ void kernel_v1(const float* __restrict__ input, float* __restrict__ o
    extern __shared__ float smem[];
    unsigned tid = threadIdx.x;
    unsigned gid = blockIdx.x * blockDim.x + threadIdx.x;
-   if (gid < N)
-      smem[tid] = input[gid];
+   smem[tid] = (gid < N) ? input[gid] : 0.f;
    __syncthreads();
    for (int s = 1; s < blockDim.x; s *= 2) {
       int idx = tid * 2 * s;
@@ -41,8 +43,7 @@ __global__ void kernel_v2(const float* __restrict__ input, float* __restrict__ o
    extern __shared__ float smem[];
    int tid = threadIdx.x;
    int gid = blockIdx.x * blockDim.x + threadIdx.x;
-   if (gid < N)
-      smem[tid] = input[gid];
+   smem[tid] = (gid < N) ? input[gid] : 0.f;
    __syncthreads();
    for (int s = blockDim.x / 2; s >= 1; s >>= 1) {
       if (tid < s)
@@ -73,7 +74,7 @@ __global__ void kernel_v3(const float* __restrict__ input, float* __restrict__ o
       output[blockIdx.x] = smem[tid];
 }
 
-__device__ void v4_warp_reduce(float* smem, int tid) {
+__device__ void v4_warp_reduce(volatile float* smem, int tid) {
    smem[tid] += smem[tid + 32];
    __syncwarp();
    smem[tid] += smem[tid + 16];
@@ -126,32 +127,32 @@ __global__ void kernel_v5(const float* __restrict__ input, float* __restrict__ o
    smem[tid] = val;
    __syncthreads();
 
-   auto fnReduce = [&smem, &tid](int half_size) {
+   auto fnReduce = [](float* smem, int tid, int half_size) {
       if (tid < half_size)
          smem[tid] += smem[tid + half_size];
       __syncthreads();
    };
 
    if (BLOCK_SIZE >= 512)
-      fnReduce(256);
+      fnReduce(smem, tid, 256);
    if (BLOCK_SIZE >= 256)
-      fnReduce(128);
+      fnReduce(smem, tid, 128);
    if (BLOCK_SIZE >= 128)
-      fnReduce(64);
+      fnReduce(smem, tid, 64);
 
-   auto fnWarpReduce = [&smem, &tid](int half_size) {
+   auto fnWarpReduce = [](volatile float* smem, int tid, int half_size) {
       smem[tid] += smem[tid + half_size];
       __syncwarp();
    };
 
    if (tid < 32) {
       if (BLOCK_SIZE >= 64)
-         fnWarpReduce(32);
-      fnWarpReduce(16);
-      fnWarpReduce(8);
-      fnWarpReduce(4);
-      fnWarpReduce(2);
-      fnWarpReduce(1);
+         fnWarpReduce(smem, tid, 32);
+      fnWarpReduce(smem, tid, 16);
+      fnWarpReduce(smem, tid, 8);
+      fnWarpReduce(smem, tid, 4);
+      fnWarpReduce(smem, tid, 2);
+      fnWarpReduce(smem, tid, 1);
    }
 
    if (0 == tid)
@@ -230,36 +231,158 @@ __global__ void kernel_v7(const float* __restrict__ input, float* __restrict__ o
       output[blockIdx.x] = val;
 }
 
-int main(int argc, char** argv) {
-   int N = 1 << 24;
-   int blockSize = 256;
-   int gridSize = (N + blockSize - 1) / blockSize;
+typedef int (*Launcher)(const float*, float*, int, int);
 
-   float* h_input = (float*)malloc(N * sizeof(float));
-   float* h_output = (float*)malloc(gridSize * sizeof(float));
-   for (int i = 0; i < N; ++i)
-      h_input[i] = 1.f;
+static int run_v0(const float* in, float* out, int N, int block) {
+   int grid = (N + block - 1) / block;
+   kernel_v0<<<grid, block, block * sizeof(float)>>>(in, out, N);
+   return grid;
+}
+
+static int run_v1(const float* in, float* out, int N, int block) {
+   int grid = (N + block - 1) / block;
+   kernel_v1<<<grid, block, block * sizeof(float)>>>(in, out, N);
+   return grid;
+}
+
+static int run_v2(const float* in, float* out, int N, int block) {
+   int grid = (N + block - 1) / block;
+   kernel_v2<<<grid, block, block * sizeof(float)>>>(in, out, N);
+   return grid;
+}
+
+static int run_v3(const float* in, float* out, int N, int block) {
+   int grid = (N + 2 * block - 1) / (2 * block);
+   kernel_v3<<<grid, block, block * sizeof(float)>>>(in, out, N);
+   return grid;
+}
+
+static int run_v4(const float* in, float* out, int N, int block) {
+   int grid = (N + 2 * block - 1) / (2 * block);
+   kernel_v4<<<grid, block, block * sizeof(float)>>>(in, out, N);
+   return grid;
+}
+
+static int run_v5(const float* in, float* out, int N, int) {
+   int grid = (N + 511) / 512;
+   kernel_v5<256><<<grid, 256, 256 * sizeof(float)>>>(in, out, N);
+   return grid;
+}
+
+static int run_v6(const float* in, float* out, int N, int block) {
+   int grid = (N + 2 * block - 1) / (2 * block);
+   kernel_v6<<<grid, block>>>(in, out, N);
+   return grid;
+}
+
+static int run_v7(const float* in, float* out, int N, int block) {
+   static int sm_count = [] {
+      int n = 0;
+      cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, 0);
+      return n;
+   }();
+   int grid = (N + block * 4 - 1) / (block * 4);
+   if (grid > sm_count * 4)
+      grid = sm_count * 4;
+   if (grid < 1)
+      grid = 1;
+   kernel_v7<<<grid, block>>>(in, out, N);
+   return grid;
+}
+
+int main(int argc, char** argv) {
+   const int block = 256;
+   const int maxN = (1 << 24) + 123;
+   const int perfN = 1 << 24;
+   const int max_partials = (maxN + block - 1) / block;
+
+   std::vector<float> h_input(maxN);
+   srand(42);
+   for (int i = 0; i < maxN; ++i)
+      h_input[i] = 2.f * rand() / RAND_MAX - 1.f;
 
    float* d_input = nullptr;
    float* d_output = nullptr;
-   cudaMalloc(&d_input, N * sizeof(float));
-   cudaMalloc(&d_output, gridSize * sizeof(float));
+   cudaMalloc(&d_input, maxN * sizeof(float));
+   cudaMalloc(&d_output, max_partials * sizeof(float));
+   cudaMemcpy(d_input, h_input.data(), maxN * sizeof(float), cudaMemcpyHostToDevice);
 
-   cudaMemcpy(d_input, h_input, N * sizeof(float), cudaMemcpyHostToDevice);
+   std::vector<float> h_partial(max_partials);
+   const int sizes[] = {1, 31, 255, 257, 1 << 20, maxN};
+   const int num_sizes = (int)(sizeof(sizes) / sizeof(sizes[0]));
 
-   kernel_v0<<<gridSize, blockSize, blockSize * sizeof(float)>>>(d_input, d_output, N);
+   auto test = [&](const char* name, Launcher fn) {
+      int passed = 0;
+      for (int N : sizes) {
+         int count = fn(d_input, d_output, N, block);
+         cudaError_t err = cudaDeviceSynchronize();
+         if (err != cudaSuccess) {
+            printf("[%s] N=%d CUDA error: %s\n", name, N, cudaGetErrorString(err));
+            return;
+         }
+         cudaMemcpy(h_partial.data(), d_output, count * sizeof(float), cudaMemcpyDeviceToHost);
+         double ref = 0.0, got = 0.0;
+         for (int i = 0; i < N; ++i)
+            ref += h_input[i];
+         for (int i = 0; i < count; ++i)
+            got += h_partial[i];
+         double tol = 1e-4 + 1e-5 * N;
+         if (fabs(got - ref) <= tol)
+            ++passed;
+         else
+            printf("[%s] N=%d FAIL got=%.6f ref=%.6f\n", name, N, got, ref);
+      }
+      printf("[%s] correctness %d/%d\n", name, passed, num_sizes);
 
-   cudaDeviceSynchronize();
+      for (int i = 0; i < 3; ++i)
+         fn(d_input, d_output, perfN, block);
+      cudaDeviceSynchronize();
 
-   cudaMemcpy(h_output, d_output, gridSize * sizeof(float), cudaMemcpyDeviceToHost);
+      cudaEvent_t start, stop;
+      cudaEventCreate(&start);
+      cudaEventCreate(&stop);
+      const int iters = 20;
+      cudaEventRecord(start);
+      for (int i = 0; i < iters; ++i)
+         fn(d_input, d_output, perfN, block);
+      cudaEventRecord(stop);
+      cudaEventSynchronize(stop);
+      float ms = 0.f;
+      cudaEventElapsedTime(&ms, start, stop);
+      ms /= iters;
+      double gbps = (double)perfN * sizeof(float) / (ms * 1e6);
+      printf("[%s] perf N=%d  %.3f ms  %.1f GB/s\n", name, perfN, ms, gbps);
+      cudaEventDestroy(start);
+      cudaEventDestroy(stop);
+   };
 
-   float total_sum = 0.f;
-   for (int i = 0; i < gridSize; ++i)
-      total_sum += h_output[i];
-   printf("Reduction Result: %f (Expected: %d)\n", total_sum, N);
+   struct TestCase { const char* name; Launcher fn; };
+   const TestCase cases[] = {
+      {"v0", run_v0}, {"v1", run_v1}, {"v2", run_v2}, {"v3", run_v3},
+      {"v4", run_v4}, {"v5", run_v5}, {"v6", run_v6}, {"v7", run_v7},
+   };
+   const int num_cases = (int)(sizeof(cases) / sizeof(cases[0]));
 
-   free(h_input), free(h_output);
-   cudaFree(d_input), cudaFree(d_output);
+   for (int a = 1; a < argc; ++a) {
+      bool found = false;
+      for (int c = 0; c < num_cases; ++c)
+         if (strcmp(argv[a], cases[c].name) == 0 || strcmp(argv[a], cases[c].name + 1) == 0)
+            found = true;
+      if (!found) {
+         printf("unknown version: %s (usage: %s [v0..v7 ...])\n", argv[a], argv[0]);
+         return 1;
+      }
+   }
 
+   for (int c = 0; c < num_cases; ++c) {
+      bool selected = argc == 1;
+      for (int a = 1; a < argc && !selected; ++a)
+         selected = strcmp(argv[a], cases[c].name) == 0 || strcmp(argv[a], cases[c].name + 1) == 0;
+      if (selected)
+         test(cases[c].name, cases[c].fn);
+   }
+
+   cudaFree(d_input);
+   cudaFree(d_output);
    return 0;
 }
